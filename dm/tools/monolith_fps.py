@@ -10,8 +10,8 @@ margin literal loaded by wait from rodata must equal 0.997.
 No whole-function hashes, build IDs, or title IDs are used; a missing or
 ambiguous invariant leaves the engine untouched.
 Verified across: Xenoblade Chronicles DE 1.0.0/1.1.2, Xenoblade Chronicles 2
-1.0.0/2.1.0, Torna 1.0.0/2.0.1, Xenoblade Chronicles 3 1.0.0/2.2.1, and
-Xenoblade Chronicles X DE 1.0.1.
+1.0.0/2.1.0, Xenoblade Chronicles 2 Switch 2 Edition 3.0.1, Torna 1.0.0/2.0.1,
+Xenoblade Chronicles 3 1.0.0/2.2.1, and Xenoblade Chronicles X DE 1.0.1.
 """
 import struct
 
