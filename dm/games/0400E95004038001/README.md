@@ -24,6 +24,27 @@ packaged launcher reached the 3.0.1 title with a scratch save and found all
 16 probed bases in that archive. On this Mac, the first launch took about
 three minutes before the launcher log opened.
 
+## Frame rate
+
+The profile keeps the game's native 60 fps setting (`fps_target` unset;
+`DM_GAME_FPS_TARGET=0`). Retail 3.0.1 initializes
+[Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval)
+(`main+0xe95460`) to `1` via its setter (`main+0xb87180`), and uses it for both
+the frame-end wait (`main+0xb8eaa0`, `period * interval * 0.997`, with `1/60` at
+`main+0xba1320`) and the simulation duration (`main+0xb86580`); the player camera
+orbit (`main+0x1c0ff0`) scales stick input by `dt * 30.0`. The shared recognizer
+(`dm/tools/monolith_fps.py`, `Monolith 2 Ounce`) exports `MONOLITH_INTERVAL`, so
+launching with `DM_FPS_TARGET=30` writes `2` (`60 / 30`) via `hle_fpslock.c` and
+paces presentation at 30 fps without `present_interval display` or build-gated
+stubs (`DM_FPS_TARGET=60` or `0` keeps 60 fps).
+
+On an Apple M4 Mac at the 3.0.1 title (`2560×1440` drawable, 25 s runs),
+launching without `DM_FPS_TARGET` left the Monolith interval at `1` (`DM_FPS_TARGET`
+unset), and launching with `DM_FPS_TARGET=30` switched
+`Monolith frame interval 1 → 2 vsyncs` and held `p50 33.24 ms / p95 33.57 ms`
+(`29.9 fps`) with no `[RED]` lines. Gameplay and in-field camera verification at
+30 fps remain open.
+
 Build it from the NUP with `scripts/build_ipa_from_nsp.py <folder> --platform mac-app`.
 On a fresh save, dismiss the Switch 2 Edition information screen, choose New
 Game and Normal, then use Plus followed by A to skip the prologue.
@@ -87,3 +108,8 @@ or older OS versions that may not grant 34 GiB VA under `increased-memory-limit`
   (retest on iOS with `DM_PSO_MTL4=0` open),
   and implements the [SDK 21 output stream](../../../docs/reference/audio.md#sdk-21s-outputstream-on-a-virtual-output-device)
   and [Opus decoder manager](../../../docs/reference/audio.md#sdk-21s-hardware-opus-decoder-manager).
+- [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval):
+  Switch 2 Edition 3.0.1 shares the engine's wait, duration and setter design
+  with PAC-authenticated prologues and inline `0.997` margin, so `DM_FPS_TARGET=30`
+  caps both simulation and presentation without build-gated stubs while the
+  profile keeps the game's native rate by default.
