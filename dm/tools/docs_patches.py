@@ -94,6 +94,8 @@ SHADER_BINDING = [
 # Profile switches: (key, the start of its value ('' = any), entry). A key is per-game data, so `game`; its goal is `host` where it is the semantics every game should get
 DEFAULT_SOON = 'a default for every game after `regress.py check` on the games'
 SWITCH_BINDING = [
+    ('mem_alias_align', '', {'what': "guest alias base alignment", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
     ('draw_barriers', '', {'what': 'draw passes ordered by the game\'s own barriers', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate', 'why': f'what NVN specifies: {DEFAULT_SOON}'}),
     ('mem_map_limit', '', {'what': 'MapPhysicalMemory limited to the application pool', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
      'why': "Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix"}),
@@ -320,9 +322,15 @@ def page():
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
                 if 'calls' in r:   # anchored: its sites on the reviewed builds
-                    got = [frame_step_sites(r['stub'], found=f) for f in r['reviewed']]; n_fs += len(got[0][0]) * (i == 0); caps_a = got[0][3]
+                    got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0); caps_a = got[0][3]
+                    def _fmt_anchored(g):
+                        head = ', '.join(f'`+{off:#x}`' for off, _ in g[0]) + ' in it'
+                        tail = '; '.join(f'{label}: ' + ', '.join(f'`+{off:#x}`' for off, _ in sites) for label, sites in g[2].items() if sites)
+                        return f'{head} ({tail})' if tail else head
+                    shown = list(dict.fromkeys(_fmt_anchored(g) for g in got))
                     lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: the one function that calls `{r["calls"]}`, its sites checked in each build\'s code; '
-                                 + 'on the reviewed builds ' + '; '.join(', '.join(f'`+{off:#x}`' for off, _ in g[0]) for g in got) + ' in it'
+                                 + 'on the reviewed builds ' + '; '.join(shown)
                                  + (f'; launcher capabilities: {", ".join(caps_a)}' if caps_a else ''))
                     continue
                 sites, _, in_others, fs_caps = frame_step_sites(r['stub'], others=r.get('others', {})); n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
