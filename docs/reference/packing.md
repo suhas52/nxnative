@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A whole Switch 2 update in a Switch 1 dump
+
+- **Symptom:** packing a dump with a complete Switch 2 update fails with `program ID 0400…, the base is 0100…`.
+- **Cause:** the packer used the base program's identity for the update. The complete update declares its Switch 2 counterpart in its own `main.npdm`, while the add-on content belongs to the base application.
+- **Fix:** `scan_dump` and `pack_dump.py` select the program declared by the requested version. A whole update may change the leading platform byte from `01` to `04` with the rest of the ID equal. Profile selection and shader inputs follow that program, and the DLC indices still use the base application's add-on content ID. Selecting `-p v0` keeps the base program.
+- **Found on:** [Red Dead Redemption: Nintendo Switch 2 Edition](../../dm/games/040000B0196AA000/README.md). The dump built with the complete update and one DLC image. `test_nsp_dump.py` covers both version selections, DLC ownership and rejection of an unrelated program ID.
+
 ### An iOS build stops when the profile has no prewarm seed list
 
 - **Symptom:** after the shader build, `build_ipa.sh` stops at `copy shader tables` because `pso_manifest.tsv` does not exist. This also stops the shell's game-framework build.
@@ -93,7 +100,7 @@
 
 - **Symptom:** `[RED] <file>.nup: 2 base packages`, `base program ID 040015100B514001 is not a base title ID`, or `010015100B515001 is not a DLC of 040015100B514001`, from a NUP of a Switch 1 game's Nintendo Switch 2 Edition ([PR #2692](https://github.com/seedds/nxnative/pull/2692)). Packed by hand on its own RomFS, the Switch 2 program crashed within a second of `nnMain` on a null `this` in a constructor: with no heap sizes the engine's heaps were never made. With an add-on older than the program: `[RED] game asks to show an error: its upgrade add-on content is older than this program needs`, then `CRASH sig=4` at the game's own trap (before the hook, a crash in `sdk` under `nn::applet::StartLibraryAppletImmediately`).
 - **Cause:** a Switch 2 Edition is one application of two programs, and `scan` took one base package and derived the application and its DLC from that program's ID. The Switch 1 program (`010015100B514000`, index 0) holds the game data; the Switch 2 program (`040015100B514001`, index 1) has a RomFS of a few files of its own, and its ID differs from the application's above the low 12 bits. The game data is not laid over the Switch 2 program by the system: Super Mario Bros. Wonder's Switch 2 code mounts its own RomFS as `content:`, and when that has no `System/AddressTable` it mounts program 0's RomFS with `nn::fs::MountRom(name, 0, …)` as `conorig:` and the upgrade add-on with `nn::fs::MountAddOnContent` as `aocup:`, and looks up each file in `aocup:`, then `conorig:`. Before that it reads `aocup:/System/AocUpgradeVersion.txt` and stops below 3 (`main+0x132b9b4`, 1.2.1) with `nn::err::ShowUnacceptableAddOnContentForUpgradeVersionError`, which the host did not answer. The host ignored that program index and served the program its own RomFS ([`fs::MountRom` with a program index](services.md#older-sdk-names-for-the-same-calls)). NUPs come in other layouts too: on S790, Wonder's and Xenoblade Chronicles X's Switch 2 Editions each hold one base package, the Switch 2 program's, whose packer had already merged the game data into its RomFS.
-- **Fix:** `scan` groups base and update packages by their NPDM's program ID; the low 12 bits are the program index, and the programs must belong to one application, which the NACP names (`SaveDataOwnerId`, else the program ID above those bits). It packs one program (`--program N`, default the highest index, the Switch 2 program), with its own updates. Each other program's RomFS, at that program's newest update no higher than the packed version, goes beside its own as `romfs_programs/<index>.img`. The host's `MountRom(name, index, …)` mounts that image (`DM_ROMFS_PROGRAMS`, default `romfs_programs` beside `DM_ROMFS`), and its own RomFS when there is none. The Mac app (a `GameDataPrograms` data bundle), the IPA and the Xcode project carry the folder beside the RomFS, and the iOS app names it when its RomFS is in Documents. A DLC's index is its title ID minus the NACP's `AddOnContentBaseId` (else the application's ID + 0x1000). The add-on is packed as DLC only, laid over no RomFS: the game checks its version and layers it itself, where a merge into the program's RomFS skipped both. The survey lists the other programs' files after the program's own, and the format check reads their images. The host answers the upgrade-version error applet with the red line above.
+- **Fix:** `scan` groups base and update packages by their NPDM's program ID; the low 12 bits are the program index, and the programs must belong to one application, which the NACP names (`SaveDataOwnerId`, else the program ID above those bits). It packs one program (`--program N`, default the highest index, the Switch 2 program), with its own updates. Each other program's RomFS, at that program's newest update no higher than the packed version, goes beside its own as `romfs_programs/<index>.img`. The host's `MountRom(name, index, …)` mounts that image (`DM_ROMFS_PROGRAMS`, default `romfs_programs` beside `DM_ROMFS`), and its own RomFS when there is none. The Mac app (a `GameDataPrograms` data bundle), the IPA and the Xcode project carry the folder beside the RomFS, and the iOS app names it when its RomFS is in Documents. A DLC's index is its title ID minus the NACP's `AddOnContentBaseId` (else the application's ID + 0x1000, or the Switch 1 counterpart's ID + 0x1000 when a NACP-less Switch 2 container's add-ons all fall in its range). The add-on is packed as DLC only, laid over no RomFS: the game checks its version and layers it itself, where a merge into the program's RomFS skipped both. The survey lists the other programs' files after the program's own, and the format check reads their images. The host answers the upgrade-version error applet with the red line above.
 - **Check:** `test_nsp_nup` Programs (the default and `--program`, both programs with updates, the one-program layout, the refusals, the script's survey, disk estimate and format check), `test_nsp_mac_app` `test_other_programs_romfs_beside_the_romfs`, `test_xcode_workflow` (staging), `t_fs` (an index with an image, one without, `DM_ROMFS_PROGRAMS`). On the Mac (M-series, 1.2.1, provisional profile): the S790 NUP packed as it is (one base, merged RomFS, which has `System/AddressTable`, so the game mounts no other RomFS) reaches the title, the menus and the character choice. Laid out as PR #2692's NUP, the program's own 144-byte RomFS (`System/RegionLangMask.txt`) with a program 0 image beside it: the game mounts `conorig:` from `romfs_programs/0.img` and `aocup:` from `aoc/1.img`. With the Switch 1 1.2.1 RomFS and the S790 add-on (`AocUpgradeVersion.txt` 1) it stops at the version check, as the console would; with that file made 3 it reads its Switch 2 heap sizes from `aocup:` and needs one file neither holds (`RSDB/DVModelBakeInfo.Product.110.rstbl.byml.zs`, only in the S790 NUP's merged tree), and with that tree as program 0's image it reaches the opening in the Flower Kingdom. A consistent two-program NUP of 1.2.1 was not at hand.
 - **Found on:** [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](../../dm/games/040015100B514001/README.md) (`040015100B514001`, 1.2.1), first packed by a contributor in [PR #2692](https://github.com/seedds/nxnative/pull/2692), whose RomFS merge this replaces; [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) is its Switch 1 program.
 
@@ -229,6 +236,13 @@
 - **Cause:** the CC4 reader handled stored members and OODL chunks. DFLT uses the same 12-byte chunk header with little-endian stored and decoded lengths. Each compressed chunk in the tested DLC holds one final DEFLATE block. The type bits are 0 for dynamic Huffman and 1 for fixed Huffman. Standard DEFLATE expects 2 for dynamic Huffman.
 - **Fix:** interpret the DFLT block type before decoding with zlib. Require the decoder to consume the whole chunk and produce exactly its declared length within the indexed member size.
 - **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) 1.10.0. All 551 compressed chunks from 83 shader members in 15 DLC archives decode. The full split adds 984 shader keys to the 98,315 from the updated game and reports no unreadable files.
+
+### TT Games CC4 layout -11 shader archives are unreadable
+
+- **Symptom:** the shader split reports `unsupported CC4 version 2, layout -11` and leaves out the shaders in those DAT archives.
+- **Cause:** the reader only understood layout -13. Layout -11 uses a 32-bit path hash with multiplier `0x199933` and a full 64-bit member offset. Its compressed shader members use headerless RFPK streams inside the same 12-byte chunk framing as OODL and DFLT.
+- **Fix:** select the hash width, hash algorithm, and offset decoding from the index layout. Read the RFPK commands within the enclosing chunk's input and output lengths, including overlapping backreferences. The reader still decodes only named `.nnx_shaders` members.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) 1.0.2. [Wanneshey reported the format and diagnosed the missing shaders](https://github.com/seedds/nxnative/issues/3595). The Mac development build reproduced the increase from 331 to 24,063 unique stages, with all five DAT archives readable.
 
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
@@ -380,6 +394,13 @@
 
 ## IPA archives
 
+### Code variants in iOS builds
+
+- **Symptom:** a fixed-rate game patch can run at the wrong speed if it starts with the stock RomFS files or a different present rate.
+- **Cause:** iOS embeds rewritten executable pages in the app. The timing data and frame pacing must agree with those pages even when the base RomFS is supplied separately.
+- **Fix:** pass the variant's own `patched/` as `PATCHED` and its directory as `DM_IOS_VARIANT`. The iOS packer carries `env.txt` and `romfs/` in `dm/variant/`. Startup applies those environment values before diagnostics and launcher choices, and places the bundled overlay first in `DM_ROMFS_OVERLAY`. A variant missing its settings or overlay stops at startup. Both bundled and separate base RomFS use the same overlay.
+- **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md#ios).
+
 ### iOS embedding rejects an alias cut in the fixups table
 
 - **Symptom:** the IPA's `gen_embed` step stops with `ValueError: dictionary update sequence element ... has length 4; 2 is required`.
@@ -410,6 +431,13 @@
 - **Found on:** reading the icon step; reproduced with a zero-byte `DM_ICON` (and `actool` run on the resulting catalog), no game files required. Applies to every game's iPhone build.
 
 ## RomFS images
+
+### RomFS image paths and shader groups fail on Windows
+
+- **Symptom:** a Windows build cannot read a resource inside `RomFS.img`, or its shader sources have backslash-separated labels that do not match the profile's slash-separated groups.
+- **Cause:** the image reader splits host paths only on `/`, assumes `os.pread` exists, and opens descriptors without `os.O_BINARY`; Windows uses `\` and does not provide `os.pread`, and text-mode descriptors can alter binary bytes. Reusing a shared backing descriptor via `os.dup` would also share the OS file cursor across concurrent readers under a seek/read fallback. Shader source labels inherited the host's separator.
+- **Fix:** normalize host paths when finding the image while preserving native separators for host lookups, open image descriptors with `os.O_BINARY` when present, bypass shared backing descriptors when `os.pread` is absent so each reader keeps an independent cursor, and route both `read()` and `readinto()` through a single offset-read helper that falls back to `lseek` + `read`. Normalize `shader_split.py` source labels (base, updates, DLC, and sibling UE3 shader caches) to `/`. Synthetic tests cover binary bytes, no-`pread` cursor independence across both read APIs, Windows path resolution, and portable labels (`dm/tools/tests/test_romfs_read.py`).
+- **Found on:** a Windows-built [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) 1.0.0 IPA ([PR #591](https://github.com/seedds/nxnative/pull/591)), reported to run on an iPhone with separate Windows front-end fixes; the reworked integration was verified with simulated no-`pread` and Windows-separator tests on macOS (no Windows host was available locally).
 
 ### RomFS folder transfers fail or leave stale game files
 
@@ -613,6 +641,13 @@
 - **Cause:** the first program's build packs each of the others from its own profile ([`oe::ExecuteProgram`](services.md#multi-program-applications-oeexecuteprogram)), each in its own build folder, `<NSP folder>/<id>_build`. `--work-dir` named one folder for all of them, so each program's `extract/<version>/RomFS.img` replaced the one before, and the package found Sunshine's image where the launcher's should be. Without `--work-dir` the folders were already apart.
 - **Fix:** `build_folder` in `scripts/build_ipa_from_nsp.py` gives a program packed with the first `<work dir>/programs/<id>_build` under `--work-dir`; the first program, a game of one program and `--program N` alone keep the folder as named. Test: `test_nsp_build_folder.py`.
 - **Found on:** [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md#found-on-this-game), 1.1.4, built by NX2Apple 1.2.1 as one IPA.
+
+### A shader capture cannot mount the launcher's RomFS
+
+- **Symptom:** A shader capture stops with `[RED] fs::MountRom(rom0, program index 0): no RomFS of program 0`, followed by a crash before the first frame.
+- **Cause:** The capture boots a child program before the packer writes the final `programs.tsv`. The child loads shared files from the launcher's RomFS. With no table, the host mounts the child's own RomFS at `rom0:` and the files are missing.
+- **Fix:** `build_ipa_from_nsp.py` gives a child program's build-time boots a temporary `DM_PROGRAMS` table with the path to program 0's packed RomFS. The same host lookup serves the capture and the final collection. `test_nsp_multi_program.py` verifies the capture sees the launcher path.
+- **Found on:** [Kingdom Hearts HD 1.5 + 2.5 ReMIX](../../dm/games/010090C022978000/README.md#found-on-this-game), 1.0.0.
 
 ### A dump tool's `.listing` files in the game's folders
 

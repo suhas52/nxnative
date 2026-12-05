@@ -21,6 +21,7 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
 static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
 static _Atomic int g_nifm_submitted;   // a request is pending; in network mode it settles as accepted when the host has an interface
+static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): local wireless / LAN local mode active in network mode
 HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, the interface's state in network mode", void, h_nifm_Submit, void) {
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
     atomic_store(&g_nifm_hold, 1);
@@ -34,8 +35,13 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
     return h > 0;
 }
-// Network mode answers from the host interface only once the submitted request has settled, so the on-hold sequence above stays the same in both modes
-static int nifm_ready(void) { return dm_net_enabled() && atomic_load(&g_nifm_submitted) && !atomic_load(&g_nifm_hold); }
+void dm_nifm_set_local_mode(int on) {
+    if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
+}
+// Network mode answers from the host interface once a submitted request has settled or local network mode is active, so the on-hold sequence above stays the same in both modes
+static int nifm_ready(void) {
+    return dm_net_enabled() && ((atomic_load(&g_nifm_submitted) && !atomic_load(&g_nifm_hold)) || atomic_load(&g_nifm_local_mode));
+}
 static int nifm_available(void) { return nifm_ready() && !dm_net_ipconfig(NULL, NULL); }
 void dm_nifm_submit_wait(void) {
     if (!dm_net_enabled()) return;
@@ -64,7 +70,9 @@ HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: 
 
 // The C entry points forward to the C++ library on Horizon. A repeated Initialize still takes a reference, and Finalize returns NotInitialized once they have all been released.
 // Shadow Generations drains these references before reinitializing SSL (main+0x12bf4e0); returning success from every Finalize leaves it spinning before the title screen.
+// In online mode (DM_NETWORK=online), releasing the last reference tears down the TLS backend's contexts and connections (hle_ssl_apple.m; weak no-op for tests without it).
 enum { SSL_NOT_INITIALIZED = 0xca7b, SSL_ALREADY_INITIALIZED = 0x1927b };
+__attribute__((weak)) uint32_t dm_ssl_finalize(void) { return RES_OK; }
 static _Atomic uint64_t g_ssl_refs;
 static Result ssl_init(void) {
     return atomic_fetch_add(&g_ssl_refs, 1) ? SSL_ALREADY_INITIALIZED : RES_OK;
@@ -72,7 +80,9 @@ static Result ssl_init(void) {
 static Result ssl_finalize(void) {
     uint64_t refs = atomic_load(&g_ssl_refs);
     while (refs && !atomic_compare_exchange_weak(&g_ssl_refs, &refs, refs - 1)) {}
-    return refs ? RES_OK : SSL_NOT_INITIALIZED;
+    if (!refs) return SSL_NOT_INITIALIZED;
+    if (refs == 1 && dm_net_online_enabled()) (void)dm_ssl_finalize();
+    return RES_OK;
 }
 HLE_FORCE("nnsslInitialize", "offline ssl initialization reference", Result, h_ssl_Initialize, void) { return ssl_init(); }
 HLE_FORCE("nnsslInitializeWithConcurrencyLimit", "offline ssl initialization reference", Result, h_ssl_InitializeLimit, unsigned limit) { (void)limit; return ssl_init(); }
@@ -106,6 +116,8 @@ void dm_sk_set_errno(int error) { t_skerr = error; int *e = sk_guest_errno(); if
 static int sk_error(int error) { dm_sk_set_errno(error); return -1; }
 static int sk_net_down(void) { return dm_net_enabled() ? 100 : SK_ENETDOWN; }
 static int sk_fail(void) { return sk_error(sk_net_down()); }
+// Offline a host lookup fails with ENETDOWN; network mode resolves numeric literals (and hostnames under DM_NETWORK=online via hle_net_resolve.c)
+static void *sk_gethost(const char *name, uint32_t cancel_id) { if (dm_net_enabled()) return dm_net_gethostbyname(name, cancel_id); dm_sk_set_errno(SK_ENETDOWN); return NULL; }
 // Network mode owns every descriptor from DM_NET_FD_BASE up, its sockets and its event descriptors; below it are the offline service's EventFd counters and local UDP sockets.
 // Checking dm_net_owns first keeps offline descriptors (0..63) off dm_net_enabled.
 static int sk_net(int fd) { return dm_net_owns(fd) && dm_net_enabled(); }
@@ -129,8 +141,8 @@ static uint64_t g_sk_generation;
 static uint16_t g_sk_ephemeral = 49152;
 static pthread_mutex_t g_efd_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_efd_c = PTHREAD_COND_INITIALIZER;
-static int sk_used(int fd) { return fd >= 0 && fd < EFD_MAX && g_efd[fd].used; }   // with g_efd_m held
-static int efd_used(int fd) { return sk_used(fd) && g_efd[fd].used == SK_EFD; }
+static int sk_kind_locked(int fd) { return fd >= 0 && fd < EFD_MAX ? g_efd[fd].used : 0; }
+static int efd_used(int fd) { return sk_kind_locked(fd) == SK_EFD; }
 static int sk_new_locked(int kind) {
     for (int i = 0; i < EFD_MAX; i++) if (!g_efd[i].used) {
         memset(&g_efd[i], 0, sizeof g_efd[i]); g_efd[i].used = kind; g_efd[i].generation = ++g_sk_generation;
@@ -138,7 +150,7 @@ static int sk_new_locked(int kind) {
     }
     return -24;   // EMFILE
 }
-static int sk_udp_locked(int fd) { return sk_used(fd) && g_efd[fd].used == SK_UDP; }
+static int sk_udp_locked(int fd) { return sk_kind_locked(fd) == SK_UDP; }
 static int efd_create(uint64_t v, int flags) {
     dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_EFD);
     if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
@@ -152,7 +164,7 @@ int dm_sk_socket(int family, int type, int protocol) {
 int dm_sk_close(int fd) {
     if (sk_net(fd)) return dm_net_close(fd);
     dm_host_mutex_lock(&g_efd_m);
-    if (!sk_used(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
+    if (!sk_kind_locked(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
     sk_packet *p = g_efd[fd].head;
     while (p) { sk_packet *next = p->next; free(p); p = next; }
     g_efd[fd].head = g_efd[fd].tail = NULL; g_efd[fd].used = 0; pthread_cond_broadcast(&g_efd_c);
@@ -246,7 +258,7 @@ int dm_sk_shutdown(int fd, int how) {
 int dm_sk_fcntl(int fd, int cmd, int value) {
     if (sk_net(fd)) return dm_net_fcntl(fd, cmd, value);
     dm_host_mutex_lock(&g_efd_m); int r = 0, err = 0;
-    if (!sk_used(fd)) err = SK_EBADF;
+    if (!sk_kind_locked(fd)) err = SK_EBADF;
     else if (cmd == 1) r = g_efd[fd].fdflags;
     else if (cmd == 2) g_efd[fd].fdflags = value & 1;
     else if (cmd == 3) r = g_efd[fd].used == SK_EFD ? (g_efd[fd].flags & 6 ? SK_NONBLOCK : 0) : g_efd[fd].flags;
@@ -385,7 +397,7 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t gen
     for (uint64_t i = 0; i < n; i++) {
         p[i].revents = 0; int fd = p[i].fd;
         if (fd < 0 || fd >= EFD_MAX || !(open >> fd & 1)) continue;
-        if (!sk_used(fd) || g_efd[fd].generation != generation[fd]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
+        if (!sk_kind_locked(fd) || g_efd[fd].generation != generation[fd]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
         if (g_efd[fd].used == SK_EFD ? g_efd[fd].count != 0 : (g_efd[fd].head != NULL || g_efd[fd].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
         if (g_efd[fd].used == SK_EFD || !g_efd[fd].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
         if (p[i].revents) ready++;
@@ -407,7 +419,7 @@ static int sk_poll_local(void *fds, uint64_t n, int ms) {
     sk_pollfd *p = fds; uint64_t open = 0, generation[EFD_MAX] = {0};
     if (!p && n) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m);
-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_used(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
+    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_kind_locked(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
     if (!open) { pthread_mutex_unlock(&g_efd_m); return sk_idle(ms); }
     // Periodically return from an endless wait, as before, so guest garbage collection/shutdown can observe a thread outside the host hook.
@@ -463,7 +475,7 @@ SKF("_ZN2nn6socket11GetPeerNameEiP8sockaddrPj", h_sk_GetPeerName21, int s, void 
 SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) { return dm_sk_shutdown(s, how); }
 HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
 HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution (cut): NULL", void *, h_sk_GetHostEnt21, const char *n) { (void)n; dm_sk_set_errno(sk_net_down()); return NULL; }
+HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution: offline NULL; network mode literals / DNS in online mode", void *, h_sk_GetHostEnt21, const char *n) { return sk_gethost(n, 0); }
 HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no session is created, ignored", void, h_sk_SetAlloc, void *r) { (void)r; }
 SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
@@ -485,11 +497,22 @@ SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, con
 HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
 HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
 HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
-HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
-    (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
+HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution: offline EAI_FAIL; network mode literals / DNS in online mode", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
+    if (dm_net_enabled()) return dm_net_getaddrinfo(h, s, hint, res, DM_NET_AI_MODERN);
+    if (res) *res = NULL; return 4;   // EAI_FAIL
 }
-HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; dm_sk_set_errno(sk_net_down()); return NULL; }
+HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo", void, h_sk_FreeAddrInfo, void *ai) { if (dm_net_enabled()) dm_net_freeaddrinfo(ai); }
+HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution: offline NULL; network mode literals / DNS in online mode", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return sk_gethost(n, 0); }
+// The SDK's cancellable host lookup (Splatoon 2 5.5.2, SDK 3.4.1): active only under DM_NETWORK=online; offline and LAN keep ENETDOWN without creating a resolver queue
+HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKc", "name resolution: offline NULL; network mode literals / DNS in online mode", void *, h_sk_GetHostByName, const char *n) { return sk_gethost(n, 0); }
+HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKci", "cancellable name resolution: offline NULL; online system DNS", void *, h_sk_GetHostCancel, const char *n, uint32_t id) { return dm_net_online_enabled() ? sk_gethost(n, id) : (dm_sk_set_errno(sk_net_down()), (void *)0); }
+HLE_FORCE("_ZN2nn6socket19RequestCancelHandleEv", "offline/LAN: 0 with ENETDOWN; online: a nonzero resolver cancel ID", uint32_t, h_sk_RequestCancel, void) {
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(sk_net_down()); return 0; }
+    return dm_net_request_cancel_handle();
+}
+HLE_FORCE("_ZN2nn6socket6CancelEi", "offline/LAN: -1 with ENETDOWN; online: cancels lookups using the ID", int, h_sk_Cancel, uint32_t id) {
+    return dm_net_online_enabled() ? dm_net_cancel(id) : sk_fail();
+}
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "the game's errno in network mode; the host's copy offline", int, h_sk_GetLastError, void) { return dm_sk_errno(); }
 // C interface
 SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
@@ -565,44 +588,23 @@ HLE_FORCE("nnsocketRecvMsg", "network mode: scatter receive through one host buf
 HLE_FORCE("nnsocketSendMsg", "network mode: gather send through one host buffer, ancillary data refused; offline (cut)", long, h_nsk_SendMsg, int s, const sk_msghdr *m, int f) { return dm_net_enabled() ? sk_sendmsg(s, m, f) : -1; }
 HLE_FORCE("nnsocketRead", "local UDP/EventFd (offline BSD service)", long, h_nsk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
 HLE_FORCE("nnsocketWrite", "local UDP/EventFd (offline BSD service)", long, h_nsk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
-HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; dm_sk_set_errno(sk_net_down()); return NULL; }
+HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution: offline NULL; network mode literals / DNS in online mode", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return sk_gethost(n, 0); }
+HLE_FORCE("nnsocketGetHostByNameCancel", "cancellable name resolution: offline NULL; online system DNS", void *, h_nsk_GetHostCancel, const char *n, uint32_t id) { return dm_net_online_enabled() ? sk_gethost(n, id) : (dm_sk_set_errno(sk_net_down()), (void *)0); }
+HLE_FORCE("nnsocketRequestCancelHandle", "offline/LAN: 0 with ENETDOWN; online: a nonzero resolver cancel ID", uint32_t, h_nsk_RequestCancel, void) {
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(sk_net_down()); return 0; }
+    return dm_net_request_cancel_handle();
+}
+HLE_FORCE("nnsocketCancel", "offline/LAN: -1 with ENETDOWN; online: cancels lookups using the ID", int, h_nsk_Cancel, uint32_t id) {
+    return dm_net_online_enabled() ? dm_net_cancel(id) : sk_fail();
+}
 HLE_FORCE("nnsocketGetLastErrno", "the game's errno in network mode, as GetLastErrno reads it; the host's copy offline", int, h_nsk_GetErrno, void) { return dm_sk_errno(); }
 HLE_FORCE("nnsocketSetLastErrno", "the host's copy, and the game's errno in network mode", void, h_nsk_SetErrno, int e) { dm_sk_set_errno(e); }
 
-// ---------- ssl: offline, tracks initialization separately from the context and connection stubs ----------
-// A context is a session of the local ssl service, so on Horizon Create works with no network and only a connection needs one; DRAGON QUEST BUILDERS 2 ends its startup when Create fails (main+0x861260).
-// Not cut: Context / Connection construction and destruction, Context::GetContextId (only read and write game objects).
+// ---------- ssl: Initialize / Finalize reference counting and features not implemented by TLS. Contexts and connections are hle_ssl.c's (online mode TLS; offline/LAN as before) ----------
 #define SSF(m, cname, ...) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, __VA_ARGS__)
-HLE_FORCE("_ZN2nn3ssl10InitializeEv", "offline ssl initialization reference", Result, h_ssl_InitCpp, void) { return ssl_init(); }
-HLE_FORCE("_ZN2nn3ssl10InitializeEj", "offline ssl initialization reference", Result, h_ssl_InitLimitCpp, unsigned limit) { (void)limit; return ssl_init(); }
-HLE_FORCE("_ZN2nn3ssl8FinalizeEv", "releases an offline ssl initialization reference", Result, h_ssl_FinCpp, void) { return ssl_finalize(); }
-HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "a session of the local ssl service: succeeds offline, connects to nothing (cut)", Result, h_ssl_CtxCreate, void *self, int v) { (void)self; (void)v; return RES_OK; }
-HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "pairs with Create (cut)", Result, h_ssl_CtxDestroy, void *self) { (void)self; return RES_OK; }
+HLE_FORCE("_ZN2nn3ssl10InitializeEv", "ssl initialization reference", Result, h_ssl_InitCpp, void) { return ssl_init(); }
+HLE_FORCE("_ZN2nn3ssl10InitializeEj", "ssl initialization reference", Result, h_ssl_InitLimitCpp, unsigned limit) { (void)limit; return ssl_init(); }
+HLE_FORCE("_ZN2nn3ssl8FinalizeEv", "releases an ssl initialization reference", Result, h_ssl_FinCpp, void) { return ssl_finalize(); }
 SSF("_ZN2nn3ssl7Context19RegisterInternalPkiEPmNS1_11InternalPkiE", h_ssl_CtxRegPki, void *self, uint64_t *id, int p) { (void)self; (void)id; (void)p; return RES_FAIL; }
-SSF("_ZN2nn3ssl7Context9RemovePkiEm", h_ssl_CtxRemovePki, void *self, uint64_t id) { (void)self; (void)id; return RES_FAIL; }
 SSF("_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj", h_ssl_BiBufSize, uint32_t *o, void *ids, unsigned n) { (void)ids; (void)n; if (o) *o = 0; return RES_FAIL; }
 SSF("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj", h_ssl_BiCerts, void **o, uint8_t *b, unsigned bs, void *ids, unsigned n) { (void)o; (void)b; (void)bs; (void)ids; (void)n; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE", h_ssl_CnCreate, void *self, void *ctx) { (void)self; (void)ctx; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection7DestroyEv", h_ssl_CnDestroy, void *self) { (void)self; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection11DoHandshakeEv", h_ssl_CnHandshake, void *self) { (void)self; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection11SetHostNameEPKcj", h_ssl_CnHost, void *self, const char *h, unsigned n) { (void)self; (void)h; (void)n; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE", h_ssl_CnIoMode, void *self, int m) { (void)self; (void)m; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection19SetSessionCacheModeENS1_16SessionCacheModeE", h_ssl_CnCache, void *self, int m) { (void)self; (void)m; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection19SetSocketDescriptorEi", h_ssl_CnSock, void *self, int s) { (void)self; (void)s; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection12GetLastErrorEPNS_6ResultE", h_ssl_CnLastErr, void *self, uint32_t *r) { (void)self; if (r) *r = RES_FAIL; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE", h_ssl_CnVerifyErr, void *self, uint32_t *r) { (void)self; if (r) *r = RES_FAIL; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection4PeekEPcPij", h_ssl_CnPeek, void *self, char *b, int *o, unsigned n) { (void)self; (void)b; (void)n; if (o) *o = 0; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection4PollEPNS1_9PollEventES3_j", h_ssl_CnPoll, void *self, void *o, void *i, unsigned t) { (void)self; (void)o; (void)i; (void)t; return RES_FAIL; }
-HLE_FORCE("_ZN2nn3ssl10Connection4ReadEPcj", "ssl service (cut): read returns -1", int, h_ssl_CnRead, void *self, char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
-HLE_FORCE("_ZN2nn3ssl10Connection5WriteEPKcj", "ssl service (cut): write returns -1", int, h_ssl_CnWrite, void *self, const char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
-// C interface: all return nnResult
-#define SSC(m, cname) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, void) { return RES_FAIL; }
-SSC("nnsslConnectionCreate", h_nssl_Create) SSC("nnsslConnectionDestroy", h_nssl_Destroy)
-SSC("nnsslConnectionDoHandshakeWithCertBuffer", h_nssl_Handshake) SSC("nnsslConnectionGetConnectionId", h_nssl_GetId)
-SSC("nnsslConnectionGetNextAlpnProto", h_nssl_GetAlpn) SSC("nnsslConnectionGetVerifyCertError", h_nssl_VerifyErr)
-SSC("nnsslConnectionPeek", h_nssl_Peek) SSC("nnsslConnectionPending", h_nssl_Pending) SSC("nnsslConnectionRead", h_nssl_Read)
-SSC("nnsslConnectionSetHostName", h_nssl_SetHost) SSC("nnsslConnectionSetIoMode", h_nssl_SetIo)
-SSC("nnsslConnectionSetNextAlpnProto", h_nssl_SetAlpn) SSC("nnsslConnectionSetOption", h_nssl_SetOpt)
-SSC("nnsslConnectionSetSessionCacheMode", h_nssl_SetCache) SSC("nnsslConnectionSetSocketDescriptor", h_nssl_SetSock)
-SSC("nnsslConnectionSetVerifyOption", h_nssl_SetVerify) SSC("nnsslConnectionWrite", h_nssl_Write)
-SSC("nnsslContextDestroy", h_nssl_CtxDestroy) SSC("nnsslContextGetContextId", h_nssl_CtxGetId)

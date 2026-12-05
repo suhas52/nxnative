@@ -11,6 +11,8 @@ direct callees (nso_match). Addresses come from relative relocations, never a
 build or title ID. A missing or ambiguous part leaves the engine untouched.
 Reviewed: Xenoblade Chronicles X DE 1.0.0/1.0.1, Xenoblade Chronicles 2 2.1.0,
 Xenoblade Chronicles 2 Switch 2 Edition 3.0.1, and Xenoblade Chronicles 3 2.2.1.
+Reviewed: Xenoblade Chronicles DE 1.0.0/1.1.2, Xenoblade Chronicles X DE
+1.0.0/1.0.1, Xenoblade Chronicles 2 2.1.0, and Xenoblade Chronicles 3 2.2.1.
 Their different code generation is explicit.
 """
 from dataclasses import dataclass
@@ -53,6 +55,11 @@ REVIEWED = (
         Signature(320, 'f2fe69c6fce2133037f0b33c8bda0d32ad5124c5335e7715698d2d3ec43db189'),
         Signature(156, '9c158583f2a97f45d5d1f4698d3eddecfebb37616572a693e381cd6c8f1a64de'),
         Signature(32, '092124b0f97f541a403cfecaacf515d343d1eef48b4486e28d4edf5a5946f278')),
+    Implementation('Monolith DE',
+        Signature(428, 'e0d37c751d4f997615ee46e7a6644f5485197f3fb1bcf0b4a6446be59709bf29'),
+        Signature(96, 'e2ceb8f33ec4239eb1d9db1bf89e7b2488a80cf6fa64b883b17b8b7fa4f5975b'),
+        Signature(32, '87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac'),
+        (0x58, 0x64)),
 )
 RET, PERIOD, MARGIN = 0xd65f03c0, 0x3c888889, 0x3f7f3b64
 
