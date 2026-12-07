@@ -118,11 +118,13 @@ static void check(int which) {
             assert(*interval == 1 && writes == 2);
         }
         munmap(base, len); return;
-    } else if (which >= 30 && which <= 37) {   // any build with the engine-derived interval: its adjacent previous value belongs to the engine
+    } else if (which >= 30 && which <= 37) {   // any build with the engine-derived interval: its adjacent previous value belongs to the engine; 30/31 also set monolith_fps_target
         g_mod[0].monolith_interval = 0x6000;
         sync = (int32_t *)(base + 0x6000);
         sync[0] = which == 31 ? 1 : which == 33 || which == 34 ? 0 : which == 35 ? -1 : which == 36 ? 5 : 2;
         sync[1] = 17;
+        sync[2] = which == 31 ? 60 : 30;
+        if (which == 30 || which == 31 || which == 32) g_mod[0].monolith_fps_target = 0x6008;
         if (which == 37) g_mod[0].native_fps_blocked = 1;
     } else if (which == 38 || which == 39) {   // Frostbite regulator negative cases: ambiguous (38) and missing GameRenderSettings.Enable guard (39)
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
@@ -238,12 +240,17 @@ static void check(int which) {
     }
     if (which >= 30 && which <= 37) {
         assert(sync[1] == 17);   // no fabricated previous-frame state
-        if (which == 30 || which == 33) {
+        if (which == 30) {
+            assert(sync[0] == 1 && sync[2] == 60 && writes == 2);
+            dm_fps_lock_tick(); assert(writes == 2);
+            sync[0] = 2; dm_fps_lock_tick(); assert(sync[0] == 1 && sync[2] == 60 && writes == 3);
+            sync[2] = 30; dm_fps_lock_tick(); assert(sync[0] == 1 && sync[2] == 60 && writes == 4);
+        } else if (which == 33) {
             assert(sync[0] == 1 && writes == 1);
             dm_fps_lock_tick(); assert(writes == 1);
             sync[0] = 2; dm_fps_lock_tick(); assert(sync[0] == 1 && writes == 2);
-        } else if (which == 31) assert(sync[0] == 2 && writes == 1);
-        else if (which == 32) assert(sync[0] == 2 && writes == 0);   // 0 target: the game's own setting
+        } else if (which == 31) assert(sync[0] == 2 && sync[2] == 30 && writes == 2);
+        else if (which == 32) assert(sync[0] == 2 && sync[2] == 30 && writes == 0);   // 0 target: the game's own setting
         else if (which == 34) assert(sync[0] == 0 && writes == 0);   // zero interval already means two vsyncs
         else if (which == 37) assert(sync[0] == 2 && writes == 0);   // discovered interval, but no verified camera correction: keep native 30
         else if (which == 35) {

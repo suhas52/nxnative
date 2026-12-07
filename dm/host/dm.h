@@ -102,6 +102,7 @@ typedef struct {
     int fps_target_f32;       // RE Engine MaxFps is float; earlier fixups name an int32 frame rate
     uint64_t liquid_render_period;   // Liquid Engine's rewritten pre-present wait, a float in milliseconds
     uint64_t monolith_interval; // Monolith's native frame interval, an int32 at main + this (monolith_fps.py); 0 = not found
+    uint64_t monolith_fps_target; // Monolith's native target FPS, an int32 at main + this (monolith_fps.py); 0 = not found
     struct { uint64_t off; uint8_t len, orig[16], cut[16]; } alias_cut[32];   // iOS-only alias cuts (patch_nso.py ALIAS_CUT rows), undone at load on Mac when alias >= DM_SWITCH_ALIAS
     int n_alias_cut;
     int native_fps_blocked;    // a required timing correction did not match: retain this main's own engine frame limits

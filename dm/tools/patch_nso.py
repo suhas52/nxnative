@@ -271,9 +271,9 @@ FPS_INTERVAL_U8 = (fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_O
                    if NAME == 'main' and not HAS_FRAME_STEP and not LEVEL5_STARTUP else None)
 if FPS_INTERVAL_U8 is not None: print(f'{NAME}: Level-5 live frame interval at main+{FPS_INTERVAL_U8:#x} (fps_target.py)')
 
-# ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
+# ---- Monolith's native interval and target FPS (the wait and simulation step share the interval; no game/build offsets) ----
 import monolith_fps
-MONOLITH_INTERVAL, monolith_why = monolith_fps.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, '')
+MONOLITH_INTERVAL, MONOLITH_FPS_TARGET, monolith_why = monolith_fps.find_all(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, None, '')
 if MONOLITH_INTERVAL is not None: print(f'{NAME}: {monolith_why} (monolith_fps.py)')
 elif monolith_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_why[6:]}: the host cannot write it')
 
@@ -2084,6 +2084,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
     if MONOLITH_INTERVAL is not None: f.write(f'# MONOLITH_INTERVAL\t{MONOLITH_INTERVAL:#x}\n')   # native wait and simulation interval (monolith_fps.py)
+    if MONOLITH_FPS_TARGET is not None: f.write(f'# MONOLITH_FPS_TARGET\t{MONOLITH_FPS_TARGET:#x}\n')   # native target FPS global (monolith_fps.py)
     if NATIVE_FPS_BLOCKED: f.write('# NATIVE_FPS_BLOCKED\t0x1\n')   # a required matched timing correction was not installed
     if UE_FIXED_PTR is not None: f.write(f'# UE_FIXED_RATE_PTR\t{UE_FIXED_PTR:#x}\n# UE_FIXED_RATE_FIELD\t{UE_FIXED_FIELD:#x}\n# UE_FIXED_RATE_FLAG\t{UE_FIXED_FLAG:#x}\n')   # Unreal's GEngine, UEngine::FixedFrameRate and bUseFixedFrameRate (ue_fixed_rate.py)
     if 'target' in UNITY_FPS: f.write(f"# UNITY_TARGET_FPS\t{UNITY_FPS['target']:#x}\n")   # Unity's Application.targetFrameRate (unity_fps.py)

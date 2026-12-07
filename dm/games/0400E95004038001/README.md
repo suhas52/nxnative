@@ -33,10 +33,18 @@ The profile keeps the game's native 60 fps setting (`fps_target` unset;
 the frame-end wait (`main+0xb8eaa0`, `period * interval * 0.997`, with `1/60` at
 `main+0xba1320`) and the simulation duration (`main+0xb86580`); the player camera
 orbit (`main+0x1c0ff0`) scales stick input by `dt * 30.0`. The shared recognizer
-(`dm/tools/monolith_fps.py`, `Monolith 2 Ounce`) exports `MONOLITH_INTERVAL`, so
-launching with `DM_FPS_TARGET=30` writes `2` (`60 / 30`) via `hle_fpslock.c` and
-paces presentation at 30 fps without `present_interval display` or build-gated
-stubs (`DM_FPS_TARGET=60` or `0` keeps 60 fps).
+(`dm/tools/monolith_fps.py`, `Monolith 2 Ounce`) exports both `MONOLITH_INTERVAL`
+(`main+0xe95460`) and `MONOLITH_FPS_TARGET` (`main+0xe95468`, derived from its
+unique FPS setter `main+0xb871b0` and read at 79 call sites via `main+0xb871a0`),
+so launching with `DM_FPS_TARGET=30` writes interval `2` (`60 / 30`) and target
+`30` via `hle_fpslock.c`, pacing presentation and temporal passes (`U_POST`
+`gTargetVelocity` fed to DLSS/MetalFX, render delta `[main+0x8c29d0+0x26c]`,
+temporal decay factors, and 2-slot vs 3-slot history ring buffers) at 30 fps
+without `present_interval display` or build-gated stubs (`DM_FPS_TARGET=60` or `0`
+keeps `60`). Before `MONOLITH_FPS_TARGET` was wired, startup's `main+0x735304`
+kept `main+0xe95468` at `60` under `DM_FPS_TARGET=30`, doubling `dpch` velocity
+scaling in `main+0x86c7b0` and halving render step / temporal decay rates,
+producing movement ghosting.
 
 On an Apple M4 Mac at the 3.0.1 title (`2560×1440` drawable, 25 s runs),
 launching without `DM_FPS_TARGET` left the Monolith interval at `1` (`DM_FPS_TARGET`
@@ -110,6 +118,8 @@ or older OS versions that may not grant 34 GiB VA under `increased-memory-limit`
   and [Opus decoder manager](../../../docs/reference/audio.md#sdk-21s-hardware-opus-decoder-manager).
 - [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval):
   Switch 2 Edition 3.0.1 shares the engine's wait, duration and setter design
-  with PAC-authenticated prologues and inline `0.997` margin, so `DM_FPS_TARGET=30`
-  caps both simulation and presentation without build-gated stubs while the
-  profile keeps the game's native rate by default.
+  with PAC-authenticated prologues and inline `0.997` margin, and adds a second
+  target-FPS global (`MONOLITH_FPS_TARGET`, `main+0xe95468`) used by its `U_POST`
+  velocity pass and temporal blending, so `DM_FPS_TARGET=30` updates both globals
+  without build-gated stubs while the profile keeps the game's native rate by
+  default.
