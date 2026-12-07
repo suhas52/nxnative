@@ -16,8 +16,9 @@ from nso_asm import ADRP, LDRX
 import monolith_fps as fps
 
 TEXT, RO, DATA, END = 0x1000, 0x1000, 0x2000, 0x4000
-WAIT, DURATION, SETTER, PERIOD = 0x100, 0x200, 0x300, 0x400
+WAIT, DURATION, SETTER, PERIOD, FPS_SETTER = 0x100, 0x200, 0x300, 0x400, 0x500
 DYN, RELA, GOT, GLOBAL, CONTEXT, VTABLE = 0x1100, 0x1200, 0x2100, 0x2300, 0x2400, 0x2500
+FPS_TARGET, FLUSH_FLAG, STEP_FLAG, ACC_F32 = 0x2310, 0x2410, 0x2412, 0x2414
 LITERAL, MARGIN = 0x1800, 0x1810
 RET = 0xd65f03c0
 
@@ -27,6 +28,8 @@ def str_w(d, n): return 0xb9000000 | n << 5 | d
 def ldr_s(d, n, off): return 0xbd400000 | (off // 4) << 10 | n << 5 | d
 def movz(d, value): return 0x52800000 | value << 5 | d
 def movk_hi(d, value): return 0x72a00000 | value << 5 | d
+def add_imm(d, n, imm): return 0x91000000 | (imm & 0xfff) << 10 | n << 5 | d
+def strb_w(s, n): return 0x39000000 | n << 5 | s
 
 
 def address(at, reg, slot):
@@ -59,6 +62,15 @@ def setter(at, slots, interleaved=False, regs=(8, 9, 10)):
     return out + [ldr_w(rt, r0), str_w(0, r0), str_w(rt, r1), RET]
 
 
+def fps_setter(at, slots, target, step_flag, const_30hz=fps.STEP_30HZ):
+    out = [ADRP(8, at, target), add_imm(8, 8, target & 0xfff), ldr_w(9, 8), 0x6b00013f, 0x540001a0]
+    out += [ADRP(9, at + 20, slots[3]), movz(10, 1), LDRX(9, 9, (slots[3] & 0xfff) // 8), strb_w(10, 9)]
+    out += [ADRP(9, at + 36, step_flag), add_imm(9, 9, step_flag & 0xfff), strb_w(10, 9)]
+    out += [ADRP(9, at + 48, slots[4]), movz(10, const_30hz & 0xffff), LDRX(9, 9, (slots[4] & 0xfff) // 8),
+            movk_hi(10, const_30hz >> 16), str_w(10, 9), str_w(0, 8), RET]
+    return out
+
+
 def image(
     shift=0,
     interval=GLOBAL,
@@ -72,12 +84,18 @@ def image(
     duplicate_setter=False,
     drop_setter=False,
     bad_duration=False,
+    with_fps_target=False,
+    fps_target=FPS_TARGET,
+    fps_init=60,
+    fps_const=fps.STEP_30HZ,
+    duplicate_fps_setter=False,
 ):
     """Build complete unwind tables and RELA records for synthetic engine code."""
     previous = interval + 4 if previous is None else previous
     waits = [WAIT + shift] + ([WAIT + shift + 0x500] if duplicate_wait else [])
     starts = [waits[0], DURATION + shift, SETTER + shift, PERIOD + shift]
-    slots = [GOT + 8 * i for i in range(3)]
+    if with_fps_target: starts.append(FPS_SETTER + shift)
+    slots = [GOT + 8 * i for i in range(5 if with_fps_target else 3)]
     period = [ADRP(8, starts[3], LITERAL), ldr_s(0, 8, LITERAL & 0xfff), RET] if literal else [
         movz(8, 0x8889), movk_hi(8, 0x3c88), 0x1e270100, RET]
     functions = {
@@ -87,6 +105,11 @@ def image(
     }
     if not drop_setter:
         functions[starts[2]] = setter(starts[2], slots, interleaved, regs=setter_regs)
+    if with_fps_target:
+        functions[starts[4]] = fps_setter(starts[4], slots, fps_target, STEP_FLAG, fps_const)
+        if duplicate_fps_setter:
+            dup = FPS_SETTER + shift + 0x400
+            functions[dup] = fps_setter(dup, slots, fps_target, STEP_FLAG, fps_const)
     if duplicate_wait:
         functions[waits[1]] = reader(waits[1], slots, margin=margin)
     if duplicate_setter:
@@ -104,12 +127,14 @@ def image(
         fde = 0x3240 + i * 24
         struct.pack_into('<ii', out, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
         struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
-    relocations = [*zip(slots, (interval, previous, CONTEXT)), (VTABLE, starts[3]), (VTABLE + 24, starts[0])]
+    got_vals = (interval, previous, CONTEXT, FLUSH_FLAG, ACC_F32) if with_fps_target else (interval, previous, CONTEXT)
+    relocations = [*zip(slots, got_vals), (VTABLE, starts[3]), (VTABLE + 24, starts[0])]
     if duplicate_wait:
         relocations += [(VTABLE + 0x40, starts[3]), (VTABLE + 0x40 + 24, waits[1])]
     struct.pack_into('<qQqQqQ', out, DYN, 7, RELA, 8, len(relocations) * 24, 0, 0)
     for i, (slot, value) in enumerate(relocations): struct.pack_into('<QQq', out, RELA + 24 * i, slot, 1027, value)
     struct.pack_into('<ii', out, interval, -1, -1)
+    if with_fps_target: struct.pack_into('<i', out, fps_target, fps_init)
     struct.pack_into('<II', out, LITERAL, fps.PERIOD, 0)
     struct.pack_into('<I', out, MARGIN, fps.MARGIN)
     return out, starts
@@ -195,6 +220,22 @@ class Discovery(unittest.TestCase):
         off, why = self.find(img)
         self.assertIsNone(off)
         self.assertFalse(why.startswith('[RED] '), why)
+
+    def test_fps_target_setter_discovery_and_validation(self):
+        img, _ = image(shift=0x40, interval=GLOBAL + 0x20, with_fps_target=True, fps_target=FPS_TARGET + 0x20, fps_init=30)
+        interval, target, why = fps.find_all(bytes(img), TEXT, RO, DATA)
+        self.assertEqual((interval, target), (GLOBAL + 0x20, FPS_TARGET + 0x20), why)
+        bad_init, _ = image(with_fps_target=True, fps_init=45)
+        self.rejected(bad_init, 'FPS target has unexpected')
+        bad_ro, _ = image(with_fps_target=True, fps_target=LITERAL)
+        self.rejected(bad_ro, 'FPS target is outside')
+        dup, _ = image(with_fps_target=True, duplicate_fps_setter=True)
+        self.rejected(dup, '2 FPS target setters')
+        bad_const, _ = image(with_fps_target=True, fps_const=0x3c888889)
+        self.rejected(bad_const, 'transition state')
+        no_got, _ = image(with_fps_target=True)
+        struct.pack_into('<Q', no_got, RELA + 3 * 24, 0)
+        self.rejected(no_got, 'FPS setter GOT slot')
 
 
 if __name__ == '__main__': unittest.main()

@@ -15,10 +15,10 @@ Xenoblade Chronicles 3 1.0.0/2.2.1, and Xenoblade Chronicles X DE 1.0.1.
 """
 import struct
 
-from loader_census import adrp, got_values, ldr64
+from loader_census import addimm, adrp, got_values, ldr64
 from nso_match import Image, MatchError
 
-RET, PERIOD, MARGIN = 0xd65f03c0, 0x3c888889, 0x3f7f3b64
+RET, PERIOD, MARGIN, STEP_30HZ = 0xd65f03c0, 0x3c888889, 0x3f7f3b64, 0x3d088889
 
 
 def _got_refs(module, start, relocations):
@@ -97,6 +97,103 @@ def _raw_setter_candidates(module):
             if adrps == 2 and ldrs == 2:
                 out.append(s)
     return out
+
+
+def _raw_fps_setter_candidates(module):
+    """Leaf FPS-target setters comparing the current global to w0, skipping transition writes to str w0 + ret."""
+    words = module.text
+    out = []
+    for s, e in sorted(module.functions.items()):
+        if not (0x38 <= e - s <= 0x60):
+            continue
+        lo, hi = s // 4, e // 4
+        if words[hi - 1] != RET or (words[hi - 2] & 0xfffffc1f) != 0xb9000000:
+            continue
+        ldrs = cmps = beqs = strbs = strs = 0
+        ok = True
+        for k in range(lo, hi - 2):
+            w = words[k]
+            if (w & 0xfffffc00) == 0xb9400000:
+                ldrs += 1
+            elif (w & 0xffe0fc1f) == 0x6b00001f:
+                cmps += 1
+            elif (w & 0xff00001f) == 0x54000000:
+                delta = ((w >> 5) & 0x7ffff) * 4
+                if delta & (1 << 20): delta -= 1 << 21
+                if k * 4 + delta != e - 8:
+                    ok = False; break
+                beqs += 1
+            elif (w & 0xfffffc00) == 0x39000000:
+                strbs += 1
+            elif (w & 0xfffffc00) == 0xb9000000:
+                strs += 1
+            elif (adrp(w, k * 4) is None and addimm(w) is None and ldr64(w) is None
+                  and (w & 0xff800000) not in (0x52800000, 0x72800000)):
+                ok = False; break
+        if ok and ldrs == 1 and cmps == 1 and beqs == 1 and strbs == 2 and strs == 1:
+            out.append(s)
+    return out
+
+
+def _fps_setter_field(module, start, relocations):
+    """Extract the target FPS global and transition writes from the FPS setter."""
+    values, compared, writes = {}, False, []
+    end = module.functions[start]
+    for at in range(start, end, 4):
+        word = struct.unpack_from('<I', module.image, at)[0]
+        page, add, load = adrp(word, at), addimm(word), ldr64(word)
+        if page: values[page[0]] = ('page', page[1]); continue
+        if add and add[1] in values and values[add[1]][0] == 'page':
+            values[add[0]] = ('address', values[add[1]][1] + add[2])
+            continue
+        if load and load[1] in values and values[load[1]][0] == 'page':
+            target = relocations.get(values[load[1]][1] + load[2])
+            if target is None: raise MatchError('FPS setter GOT slot has no relative relocation')
+            values[load[0]] = ('address', target)
+            continue
+        if word & 0xff800000 == 0x52800000:   # movz wD, #imm (shift 0 or 16)
+            shift = 16 if (word >> 21) & 1 else 0
+            values[word & 31] = ('imm', ((word >> 5) & 0xffff) << shift)
+            continue
+        if word & 0xff800000 == 0x72800000:   # movk wD, #imm, lsl #16
+            prev = values.get(word & 31)
+            if prev is None or prev[0] != 'imm' or ((word >> 21) & 1) != 1:
+                raise MatchError('FPS setter constant load is unreviewed')
+            values[word & 31] = ('imm', (prev[1] & 0xffff) | (((word >> 5) & 0xffff) << 16))
+            continue
+        if word & 0xffc00000 == 0xb9400000:   # ldr wD, [xB]
+            base = values.get((word >> 5) & 31)
+            if base is None or base[0] != 'address' or (word >> 10) & 0xfff:
+                raise MatchError('FPS setter does not read target FPS directly')
+            values[word & 31] = ('read', base[1])
+            continue
+        if word & 0xffe0fc1f == 0x6b00001f:   # cmp wN, w0
+            if values.get((word >> 5) & 31, (None,))[0] != 'read' or (word >> 16) & 31 != 0:
+                raise MatchError('FPS setter compares unexpected values')
+            compared = True
+            continue
+        if word & 0xff00001f == 0x54000000:   # b.eq <target store>
+            delta = ((word >> 5) & 0x7ffff) * 4
+            if delta & (1 << 20): delta -= 1 << 21
+            if not compared or at + delta != end - 8:
+                raise MatchError('FPS setter branch does not skip to the target write')
+            continue
+        if word & 0xffc00000 in (0x39000000, 0xb9000000):   # strb / str wS, [xB]
+            base = values.get((word >> 5) & 31)
+            if base is None or base[0] != 'address' or (word >> 10) & 0xfff:
+                raise MatchError('FPS setter does not write directly')
+            src = ('input', 0) if word & 31 == 0 else values.get(word & 31)
+            writes.append((base[1], src, word & 0xffc00000 == 0x39000000))
+            continue
+        if word == RET and at == end - 4: continue
+        raise MatchError('FPS setter contains an unreviewed operation')
+    if (len(writes) != 4
+            or writes[0][1:] != (('imm', 1), True)
+            or writes[1][1:] != (('imm', 1), True)
+            or writes[2][1:] != (('imm', STEP_30HZ), False)
+            or writes[3][1:] != (('input', 0), False)):
+        raise MatchError('FPS setter writes do not match transition state')
+    return writes[3][0]
 
 
 def locate_interval_setter(module, *, expected_current=None):
@@ -201,13 +298,13 @@ def _is_duration_getter(module, start):
     return has_blr and has_scvtf and has_fmul_s0 and has_two and not has_fdiv_or_ucvtf
 
 
-def find(img, text_end, ro_off, data_off):
-    """(interval offset, evidence), or (None, why); a broken match is [RED]."""
+def find_all(img, text_end, ro_off, data_off):
+    """(interval offset, fps target offset, evidence), or (None, None, why); a broken match is [RED]."""
     try: module = Image(img, text_end)
-    except MatchError: return None, 'no Monolith frame interval (no complete function boundaries)'
+    except MatchError: return None, None, 'no Monolith frame interval (no complete function boundaries)'
     raw_setters = _raw_setter_candidates(module)
     if not raw_setters:
-        return None, 'no Monolith frame interval'
+        return None, None, 'no Monolith frame interval'
     relocations = got_values(img)
     period_fns = {s for s, e in module.functions.items() if e - s in (12, 16) and _period(module, s, ro_off, data_off)}
     vtable_waits = sorted({
@@ -224,8 +321,8 @@ def find(img, text_end, ro_off, data_off):
 
     if not valid_setters:
         if vtable_waits:
-            return None, '[RED] Monolith frame interval: ' + '; '.join(setter_errors)
-        return None, 'no Monolith frame interval'
+            return None, None, '[RED] Monolith frame interval: ' + '; '.join(setter_errors)
+        return None, None, 'no Monolith frame interval'
 
     try:
         if len(valid_setters) != 1:
@@ -270,9 +367,29 @@ def find(img, text_end, ro_off, data_off):
         duration, context = durations[0]
         if context & 7 or not data_off <= context <= len(img) - 8:
             raise MatchError('context pointer is outside writable module data')
-        return current, f'Monolith frame interval at {current:#x}: setter {setter:#x}, duration {duration:#x}, wait {wait:#x}, context {context:#x}'
+
+        fps_target = None
+        fps_cands = _raw_fps_setter_candidates(module)
+        if fps_cands:
+            if len(fps_cands) != 1:
+                raise MatchError(f'{len(fps_cands)} FPS target setters')
+            fps_target = _fps_setter_field(module, fps_cands[0], relocations)
+            if fps_target & 3 or not data_off <= fps_target <= len(img) - 4:
+                raise MatchError('FPS target is outside writable module data')
+            if struct.unpack_from('<i', img, fps_target)[0] not in (30, 60):
+                raise MatchError('FPS target has unexpected initial value')
+
+        why = f'Monolith frame interval at {current:#x}: setter {setter:#x}, duration {duration:#x}, wait {wait:#x}, context {context:#x}'
+        if fps_target is not None: why += f', fps_target {fps_target:#x}'
+        return current, fps_target, why
     except (MatchError, KeyError, IndexError, struct.error) as error:
-        return None, f'[RED] Monolith frame interval: {error}'
+        return None, None, f'[RED] Monolith frame interval: {error}'
+
+
+def find(img, text_end, ro_off, data_off):
+    """(interval offset, evidence), or (None, why); a broken match is [RED]."""
+    interval, _, why = find_all(img, text_end, ro_off, data_off)
+    return interval, why
 
 
 if __name__ == '__main__':
@@ -282,5 +399,5 @@ if __name__ == '__main__':
         try: mod = nso.read(path)
         except nso.Error as error: print(f'{path}\t-\t{error}'); continue
         image = bytes(mod.image) + bytes(mod.bss)
-        offset, why = find(image, mod.text_end, mod.segments[1][0], mod.segments[2][0])
+        _, _, why = find_all(image, mod.text_end, mod.segments[1][0], mod.segments[2][0])
         print(f'{path}\t{mod.build_id[:16].hex()}\t{why}')

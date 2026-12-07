@@ -143,6 +143,7 @@ typedef struct {
     uint64_t cry_maxfps;             // CryEngine sys_MaxFPS int32 CVar in main's writable data (fps_target.py); 0 = none
     uint64_t cry_render_period;      // Saber CryEngine render-thread minimum frame period float in seconds (fps_target.py); 0 = none
     uint64_t monolith_interval; // Monolith's native frame interval, an int32 at main + this (monolith_fps.py); 0 = not found
+    uint64_t monolith_fps_target; // Monolith's native target FPS, an int32 at main + this (monolith_fps.py); 0 = not found
     struct { uint64_t off; uint8_t len, orig[16], cut[16]; } alias_cut[32];   // iOS-only alias cuts (patch_nso.py ALIAS_CUT rows), undone at load on Mac when alias >= DM_SWITCH_ALIAS
     int n_alias_cut;
     int native_fps_blocked;    // a required timing correction did not match: retain this main's own engine frame limits
