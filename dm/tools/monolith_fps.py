@@ -37,7 +37,7 @@ def _got_refs(module, start, relocations):
         if target is not None: refs.add(target)
         if ins.mnemonic in ('bl', 'blr'):
             for reg in range(19): pages.pop(reg, None)
-        elif ins.mnemonic in ('b', 'br', 'ret'):
+        elif ins.mnemonic in ('b', 'br', 'ret', 'retab', 'retaa'):
             pages.clear()
     return refs
 
@@ -80,22 +80,25 @@ def _setter_fields(module, start, relocations):
 
 
 def _raw_setter_candidates(module):
-    """32-byte functions whose instructions match ADRP/LDR setup + ldr w + str w0 + str w + ret."""
+    """32-byte functions whose instructions match 2x ADRP/LDR64 + ldr w + str w0 + str w + ret in any schedule."""
     words = module.text
     out = []
     for s, e in sorted(module.functions.items()):
         if e - s != 32:
             continue
         i = s // 4
-        if (words[i + 7] == RET
-                and (words[i + 4] & 0xffc00000) == 0xb9400000
-                and (words[i + 5] & 0xffc0001f) == 0xb9000000
-                and (words[i + 6] & 0xffc00000) == 0xb9000000):
-            # Confirm the first 4 words are ADRP/LDR64 setup (either sequential or interleaved).
-            adrps = sum(1 for k in range(4) if adrp(words[i + k], (i + k) * 4) is not None)
-            ldrs = sum(1 for k in range(4) if ldr64(words[i + k]) is not None)
-            if adrps == 2 and ldrs == 2:
-                out.append(s)
+        if words[i + 7] != RET:
+            continue
+        adrps = ldr64s = ldrws = strw0s = strws = 0
+        for k in range(7):
+            w = words[i + k]
+            if adrp(w, (i + k) * 4) is not None: adrps += 1
+            elif ldr64(w) is not None: ldr64s += 1
+            elif (w & 0xffc00000) == 0xb9400000: ldrws += 1
+            elif (w & 0xffc0001f) == 0xb9000000: strw0s += 1
+            elif (w & 0xffc00000) == 0xb9000000: strws += 1
+        if adrps == 2 and ldr64s == 2 and ldrws == 1 and strw0s == 1 and strws == 1:
+            out.append(s)
     return out
 
 
@@ -277,7 +280,7 @@ def _wait_rodata_float_literals(module, start, ro_off, data_off):
         if p: pages[p[0]] = p[1]
         if ins.mnemonic in ('bl', 'blr'):
             for reg in range(19): pages.pop(reg, None)
-        elif ins.mnemonic in ('b', 'br', 'ret'):
+        elif ins.mnemonic in ('b', 'br', 'ret', 'retab', 'retaa'):
             pages.clear()
     return vals
 

@@ -52,9 +52,12 @@ def reader(at, slots, extra=False, fcsel_two=False, margin=False, divider=False)
     return out + [RET]
 
 
-def setter(at, slots, interleaved=False, regs=(8, 9, 10)):
+def setter(at, slots, interleaved=False, regs=(8, 9, 10), hoisted_load=False):
     r0, r1, rt = regs
     a, b = address(at, r0, slots[0]), address(at + 8, r1, slots[1])
+    if hoisted_load:
+        # Switch 2 Ounce codegen schedules ldr w before the second GOT ldr x.
+        return [ADRP(r0, at, slots[0]), ADRP(r1, at + 4, slots[1]), a[1], ldr_w(rt, r0), b[1], str_w(0, r0), str_w(rt, r1), RET]
     if interleaved: out = a + b
     else:
         # Both forms occur in the engine, with equivalent data flow.
@@ -89,6 +92,7 @@ def image(
     fps_init=60,
     fps_const=fps.STEP_30HZ,
     duplicate_fps_setter=False,
+    hoisted_load=False,
 ):
     """Build complete unwind tables and RELA records for synthetic engine code."""
     previous = interval + 4 if previous is None else previous
@@ -104,7 +108,7 @@ def image(
         starts[3]: period,
     }
     if not drop_setter:
-        functions[starts[2]] = setter(starts[2], slots, interleaved, regs=setter_regs)
+        functions[starts[2]] = setter(starts[2], slots, interleaved, regs=setter_regs, hoisted_load=hoisted_load)
     if with_fps_target:
         functions[starts[4]] = fps_setter(starts[4], slots, fps_target, STEP_FLAG, fps_const)
         if duplicate_fps_setter:
@@ -222,7 +226,7 @@ class Discovery(unittest.TestCase):
         self.assertFalse(why.startswith('[RED] '), why)
 
     def test_fps_target_setter_discovery_and_validation(self):
-        img, _ = image(shift=0x40, interval=GLOBAL + 0x20, with_fps_target=True, fps_target=FPS_TARGET + 0x20, fps_init=30)
+        img, _ = image(shift=0x40, interval=GLOBAL + 0x20, with_fps_target=True, fps_target=FPS_TARGET + 0x20, fps_init=30, hoisted_load=True)
         interval, target, why = fps.find_all(bytes(img), TEXT, RO, DATA)
         self.assertEqual((interval, target), (GLOBAL + 0x20, FPS_TARGET + 0x20), why)
         bad_init, _ = image(with_fps_target=True, fps_init=45)
